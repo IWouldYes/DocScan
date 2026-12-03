@@ -31,7 +31,7 @@ jobs:
           pip install -r requirements.txt pyinstaller
           pyinstaller --noconfirm --windowed --name DocScan \
             --osx-bundle-identifier pl.docscan.app \
-            --collect-data customtkinter --hidden-import PIL._tkinter_finder \
+            --collect-data customtkinter --hidden-import PIL._tkinter_finder --collect-all sqlcipher3 \
             --add-data "build_tess:tesseract" docscan.py
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string DocScan uzywa kamery do skanowania dokumentow" dist/DocScan.app/Contents/Info.plist
           codesign --force --deep -s - dist/DocScan.app
@@ -69,7 +69,7 @@ jobs:
         run: |
           pip install -r requirements.txt pyinstaller
           pyinstaller --noconfirm --windowed --name DocScan \
-            --collect-data customtkinter --hidden-import PIL._tkinter_finder \
+            --collect-data customtkinter --hidden-import PIL._tkinter_finder --collect-all sqlcipher3 \
             --add-data "build_tess;tesseract" docscan.py
           cd dist && 7z a -tzip ../DocScan-windows.zip DocScan
       - uses: actions/upload-artifact@v4
@@ -97,7 +97,7 @@ jobs:
         run: |
           pip install -r requirements.txt pyinstaller
           pyinstaller --noconfirm --onefile --windowed --name DocScan \
-            --collect-data customtkinter --hidden-import PIL._tkinter_finder docscan.py
+            --collect-data customtkinter --hidden-import PIL._tkinter_finder --collect-all sqlcipher3 docscan.py
           tar -czf DocScan-linux.tar.gz -C dist DocScan
       - uses: actions/upload-artifact@v4
         with:

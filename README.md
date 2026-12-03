@@ -25,8 +25,11 @@ Skrypty automatycznie tworzą środowisko wirtualne i instalują zależności z 
 - Ręczna korekta narożników poprzez ich przeciągnięcie.
 - Tryby obrazu: kolor, skala szarości, czarno-biały.
 - Rozpoznawanie tekstu (Tesseract) z opcjonalnym filtrowaniem błędnie rozpoznanych znaków.
+- Pobieranie dokładniejszych modeli językowych OCR (tessdata_best) bezpośrednio z aplikacji.
 - Eksport skanu (PNG, JPG, PDF) oraz tekstu (TXT).
 - Archiwum: zapis oryginału, skanu i tekstu w bazie danych wraz z tagami oraz wyszukiwanie według tagów.
+- Baza danych jest szyfrowana hasłem (SQLCipher, AES-256). Utrata hasła uniemożliwia odzyskanie danych.
+- Skalowanie interfejsu: Ctrl + / Ctrl - (Ctrl 0 przywraca 100%; na macOS Cmd).
 
 ## Lokalizacja bazy danych
 

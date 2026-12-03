@@ -8,9 +8,9 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import sys
 import threading
+import urllib.request
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
@@ -22,6 +22,11 @@ import cv2
 import numpy as np
 import pytesseract
 from PIL import Image, ImageOps, ImageTk
+
+try:
+    from sqlcipher3 import dbapi2 as sqlcipher
+except ImportError:
+    sqlcipher = None
 
 try:
     from build_info import BUILD
@@ -51,6 +56,21 @@ def system_libs():
             os.environ.pop("LD_LIBRARY_PATH", None)
         else:
             os.environ["LD_LIBRARY_PATH"] = saved
+
+
+LANG_NAMES = {"pol": "polski", "eng": "angielski", "deu": "niemiecki", "fra": "francuski", "spa": "hiszpański",
+              "ita": "włoski", "ces": "czeski", "ukr": "ukraiński", "rus": "rosyjski"}
+TESSDATA_URL = "https://github.com/tesseract-ocr/tessdata_best/raw/main/{}.traineddata"
+
+
+def user_tessdata():
+    return os.path.join(data_dir(), "tessdata")
+
+
+def apply_tessdata():
+    d = user_tessdata()
+    if os.path.isdir(d) and any(f.endswith(".traineddata") for f in os.listdir(d)):
+        os.environ["TESSDATA_PREFIX"] = d
 
 
 def find_tesseract():
@@ -415,14 +435,58 @@ TAGS_SQL = ("(SELECT group_concat(g.name, ', ') FROM scan_tags st JOIN tags g ON
             "WHERE st.scan_id = s.id)")
 
 
+class WrongPassword(Exception):
+    pass
+
+
+def sql_quote(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def db_path():
+    return os.path.join(data_dir(), "docscan.db")
+
+
+def is_plaintext_db(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
+def migrate_plain(path, password):
+    tmp = path + ".enc"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    con = sqlcipher.connect(path)
+    try:
+        con.execute(f"ATTACH DATABASE {sql_quote(tmp)} AS encrypted KEY {sql_quote(password)}")
+        con.execute("SELECT sqlcipher_export('encrypted')").fetchone()
+        con.execute("DETACH DATABASE encrypted")
+    finally:
+        con.close()
+    Database(tmp, password).con.close()
+    os.replace(tmp, path)
+
+
 class Database:
-    def __init__(self, path=None):
-        path = path or os.path.join(data_dir(), "docscan.db")
+    def __init__(self, path, password):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.path = path
-        self.con = sqlite3.connect(path)
+        self.con = sqlcipher.connect(path)
+        self.con.execute("PRAGMA key = " + sql_quote(password))
+        try:
+            self.con.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        except sqlcipher.DatabaseError:
+            self.con.close()
+            raise WrongPassword()
         self.con.execute("PRAGMA foreign_keys = ON")
         self.con.executescript(SCHEMA)
+
+    def rekey(self, password):
+        self.con.commit()
+        self.con.execute("PRAGMA rekey = " + sql_quote(password))
 
     def _set_tags(self, sid, tags):
         c = self.con
@@ -492,6 +556,65 @@ class Database:
             "GROUP BY g.id ORDER BY c DESC, g.name LIMIT ?", (n,)).fetchall()
 
 
+class LanguageDialog(ctk.CTkToplevel):
+    def __init__(self, master, on_done):
+        super().__init__(master)
+        self.title("Modele językowe OCR")
+        self.geometry("460x520")
+        self.resizable(False, False)
+        self.transient(master)
+        self.on_done = on_done
+        ctk.CTkLabel(self, text="Wybierz języki do pobrania. Pobierane są dokładniejsze modele (tessdata_best), "
+                                "około 15 MB na język. Zastąpią one modele zainstalowane w systemie.",
+                     wraplength=410, justify="left").pack(anchor="w", padx=20, pady=(18, 10))
+        self.vars = {}
+        for code, name in LANG_NAMES.items():
+            v = ctk.BooleanVar(value=code in ("pol", "eng"))
+            ctk.CTkCheckBox(self, text=f"{name} ({code})", variable=v).pack(anchor="w", padx=28, pady=3)
+            self.vars[code] = v
+        self.info = ctk.CTkLabel(self, text="", wraplength=410, justify="left")
+        self.info.pack(anchor="w", padx=20, pady=(10, 0))
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=14)
+        self.btn = ctk.CTkButton(row, text="Pobierz", height=38, command=self.start)
+        self.btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        ctk.CTkButton(row, text="Zamknij", height=38, fg_color="#2b2d34", hover_color="#383b44",
+                      command=self.destroy).pack(side="left", expand=True, fill="x", padx=(6, 0))
+
+    def start(self):
+        langs = [c for c, v in self.vars.items() if v.get()]
+        if not langs:
+            return
+        self.btn.configure(state="disabled")
+        threading.Thread(target=self.work, args=(langs,), daemon=True).start()
+
+    def work(self, langs):
+        d = user_tessdata()
+        try:
+            os.makedirs(d, exist_ok=True)
+            for i, c in enumerate(langs):
+                self.after(0, lambda c=c, i=i: self.info.configure(
+                    text=f"Pobieranie: {c} ({i + 1}/{len(langs)})…", text_color="#8b8f9a"))
+                tmp = os.path.join(d, c + ".part")
+                with urllib.request.urlopen(TESSDATA_URL.format(c), timeout=60) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                if os.path.getsize(tmp) < 100000:
+                    raise RuntimeError(f"Nieprawidłowy plik modelu: {c}")
+                os.replace(tmp, os.path.join(d, c + ".traineddata"))
+            self.after(0, lambda: self.finish(None))
+        except Exception as e:
+            err = str(e)
+            self.after(0, lambda: self.finish(err))
+
+    def finish(self, err):
+        if err:
+            self.info.configure(text=f"Błąd pobierania: {err}", text_color="#f87171")
+            self.btn.configure(state="normal")
+        else:
+            self.on_done()
+            self.destroy()
+
+
 class SaveDialog(ctk.CTkToplevel):
     def __init__(self, master, title, tags, update=False):
         super().__init__(master)
@@ -523,13 +646,53 @@ class SaveDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class PasswordDialog(ctk.CTkToplevel):
+    def __init__(self, master, title, message, confirm=False, error=""):
+        super().__init__(master)
+        self.title(title)
+        self.geometry("460x330" if confirm else "460x250")
+        self.resizable(False, False)
+        self.transient(master)
+        self.result = None
+        self.confirm = confirm
+        ctk.CTkLabel(self, text=message, wraplength=410, justify="left").pack(anchor="w", padx=20, pady=(18, 10))
+        self.p1 = ctk.CTkEntry(self, show="•", height=36, placeholder_text="Hasło")
+        self.p1.pack(fill="x", padx=20)
+        self.p2 = None
+        if confirm:
+            self.p2 = ctk.CTkEntry(self, show="•", height=36, placeholder_text="Powtórz hasło")
+            self.p2.pack(fill="x", padx=20, pady=(10, 0))
+        self.err = ctk.CTkLabel(self, text=error, text_color="#f87171", wraplength=410, justify="left")
+        self.err.pack(anchor="w", padx=20, pady=(8, 0))
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=14)
+        ctk.CTkButton(row, text="Zatwierdź", height=38, command=self.ok).pack(side="left", expand=True, fill="x", padx=(0, 6))
+        ctk.CTkButton(row, text="Anuluj", height=38, fg_color="#2b2d34", hover_color="#383b44",
+                      command=self.destroy).pack(side="left", expand=True, fill="x", padx=(6, 0))
+        self.bind("<Return>", lambda e: self.ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.after(200, lambda: (self.lift(), self.p1.focus_force()))
+
+    def ok(self):
+        pw = self.p1.get()
+        if not pw:
+            self.err.configure(text="Hasło nie może być puste.")
+        elif self.confirm and len(pw) < 6:
+            self.err.configure(text="Hasło musi składać się z co najmniej 6 znaków.")
+        elif self.confirm and pw != self.p2.get():
+            self.err.configure(text="Podane hasła nie są identyczne.")
+        else:
+            self.result = pw
+            self.destroy()
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         self.title(f"DocScan ({BUILD})")
-        self.geometry("1280x800")
+        self.geometry(f"{min(1280, self.winfo_screenwidth() - 40)}x{min(800, self.winfo_screenheight() - 100)}")
         self.minsize(960, 600)
 
         self.src = None
@@ -540,8 +703,10 @@ class App(ctk.CTk):
         self.tess = find_tesseract()
         if self.tess:
             pytesseract.pytesseract.tesseract_cmd = self.tess
+        apply_tessdata()
 
-        self.db = Database()
+        self.db = None
+        self.zoom = 1.0
         self.current_id = None
         self.sel_id = None
         self.sel_imgs = None
@@ -549,7 +714,7 @@ class App(ctk.CTk):
         self._thumbs = []
         self._sjob = None
         self._build()
-        self.refresh_db()
+        self._bind_zoom()
         if not self.tess:
             self.status("Nie znaleziono programu Tesseract OCR. Należy go zainstalować i dodać do zmiennej PATH.", err=True)
 
@@ -557,42 +722,43 @@ class App(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        side = ctk.CTkFrame(self, width=250, corner_radius=0, fg_color="#1f2026")
+        side = ctk.CTkScrollableFrame(self, width=230, corner_radius=0, fg_color="#1f2026",
+                                      scrollbar_button_color="#1f2026", scrollbar_button_hover_color="#383b44")
         side.grid(row=0, column=0, sticky="nsw")
-        side.grid_propagate(False)
 
-        ctk.CTkLabel(side, text="DocScan", font=ctk.CTkFont(size=26, weight="bold")).pack(anchor="w", padx=20, pady=(24, 0))
-        ctk.CTkLabel(side, text="Skanowanie dokumentów i OCR", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(0, 20))
+        ctk.CTkLabel(side, text="DocScan", font=ctk.CTkFont(size=26, weight="bold")).pack(anchor="w", padx=20, pady=(14, 0))
+        ctk.CTkLabel(side, text="Skanowanie dokumentów i OCR", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(0, 8))
 
         def btn(text, cmd, primary=False):
-            b = ctk.CTkButton(side, text=text, command=cmd, height=40, anchor="w",
+            b = ctk.CTkButton(side, text=text, command=cmd, height=34, anchor="w",
                               fg_color=ACCENT if primary else "#2b2d34",
                               hover_color="#3b73d9" if primary else "#383b44")
-            b.pack(fill="x", padx=16, pady=4)
+            b.pack(fill="x", padx=16, pady=2)
             return b
 
         btn("Wykonaj zdjęcie", self.open_camera, True)
         btn("Wczytaj z pliku", self.open_file, True)
 
-        ctk.CTkLabel(side, text="Tryb obrazu", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(20, 4))
+        ctk.CTkLabel(side, text="Tryb obrazu", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(10, 2))
         self.mode = ctk.CTkSegmentedControl = ctk.CTkSegmentedButton(
             side, values=["Kolor", "Szary", "Czarno-biały"], command=lambda v: self.on_region_changed())
         self.mode.set("Szary")
         self.mode.pack(fill="x", padx=16)
 
-        ctk.CTkLabel(side, text="Język rozpoznawania", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(side, text="Język rozpoznawania", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(8, 2))
         self.lang = ctk.CTkOptionMenu(side, values=self._languages())
         self.lang.pack(fill="x", padx=16)
+        btn("Pobierz dokładniejsze modele", self.open_lang_dialog)
         self.filter = ctk.CTkCheckBox(side, text="Filtruj błędnie rozpoznane znaki", command=self.schedule_ocr)
         self.filter.select()
-        self.filter.pack(anchor="w", padx=20, pady=(10, 0))
+        self.filter.pack(anchor="w", padx=20, pady=(8, 0))
 
-        ctk.CTkLabel(side, text="Skan", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(20, 4))
+        ctk.CTkLabel(side, text="Skan", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(10, 2))
         btn("Obróć o 90°", self.rotate)
         btn("Wykryj krawędzie ponownie", self.redetect)
         self.ocr_btn = btn("Rozpoznaj tekst", self.run_ocr)
 
-        ctk.CTkLabel(side, text="Eksport", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(20, 4))
+        ctk.CTkLabel(side, text="Eksport", text_color="#8b8f9a").pack(anchor="w", padx=20, pady=(10, 2))
         btn("Zapisz skan (PNG/JPG/PDF)", self.save_image)
         btn("Zapisz tekst (.txt)", self.save_text)
         btn("Kopiuj tekst do schowka", self.copy_text)
@@ -624,19 +790,27 @@ class App(ctk.CTk):
         self.status_lbl.grid(row=1, column=0, sticky="ew", padx=6, pady=(6, 0))
 
     def _languages(self):
-        want = ["pol+eng", "pol", "eng"]
         try:
             with system_libs():
-                avail = set(pytesseract.get_languages(config=""))
+                avail = [l for l in pytesseract.get_languages(config="") if l != "osd"]
         except Exception:
-            return want
-        out = []
-        if {"pol", "eng"} <= avail:
-            out.append("pol+eng")
-        out += [l for l in ("pol", "eng") if l in avail]
-        if not out:
-            out = [l for l in sorted(avail) if l != "osd"] or want
-        return out
+            return ["pol+eng", "pol", "eng"]
+        if not avail:
+            return ["pol+eng", "pol", "eng"]
+        first = [l for l in ("pol", "eng") if l in avail]
+        out = ["pol+eng"] if len(first) == 2 else []
+        return out + first + sorted(l for l in avail if l not in first)
+
+    def open_lang_dialog(self):
+        LanguageDialog(self, self.on_langs_updated)
+
+    def on_langs_updated(self):
+        apply_tessdata()
+        values = self._languages()
+        self.lang.configure(values=values)
+        self.lang.set(values[0])
+        self.status("Modele językowe zostały zainstalowane")
+        self.schedule_ocr()
 
     def status(self, msg, err=False):
         self.status_lbl.configure(text=msg, text_color="#f87171" if err else "#8b8f9a")
@@ -753,9 +927,81 @@ class App(ctk.CTk):
         if show:
             self.tabs.set("Tekst")
 
+    def _bind_zoom(self):
+        up = ["<Control-plus>", "<Control-equal>", "<Control-KP_Add>"]
+        down = ["<Control-minus>", "<Control-KP_Subtract>"]
+        reset = ["<Control-0>", "<Control-KP_0>"]
+        if sys.platform == "darwin":
+            up += ["<Command-plus>", "<Command-equal>"]
+            down += ["<Command-minus>"]
+            reset += ["<Command-0>"]
+        for k in up:
+            self.bind_all(k, lambda e: self.set_zoom(self.zoom + 0.1))
+        for k in down:
+            self.bind_all(k, lambda e: self.set_zoom(self.zoom - 0.1))
+        for k in reset:
+            self.bind_all(k, lambda e: self.set_zoom(1.0))
+
+    def set_zoom(self, value):
+        value = round(min(2.0, max(0.6, value)), 1)
+        if value == self.zoom:
+            return
+        self.zoom = value
+        ctk.set_widget_scaling(value)
+        self.status(f"Skala interfejsu: {int(value * 100)}%")
+
+    def ensure_db(self):
+        if self.db:
+            return True
+        if sqlcipher is None:
+            self.status("Brak biblioteki sqlcipher3-wheels – baza danych jest niedostępna.", err=True)
+            return False
+        path = db_path()
+        plain = os.path.exists(path) and is_plaintext_db(path)
+        if not os.path.exists(path):
+            msg, confirm = ("Utwórz hasło szyfrujące bazę danych. Utrata hasła uniemożliwia "
+                            "odzyskanie zapisanych danych."), True
+        elif plain:
+            msg, confirm = "Wykryto nieszyfrowaną bazę danych. Ustaw hasło, aby ją zaszyfrować.", True
+        else:
+            msg, confirm = "Podaj hasło do bazy danych.", False
+        error = ""
+        while True:
+            dlg = PasswordDialog(self, "Baza danych", msg, confirm, error)
+            self.wait_window(dlg)
+            if dlg.result is None:
+                return False
+            try:
+                if plain:
+                    migrate_plain(path, dlg.result)
+                    plain = False
+                self.db = Database(path, dlg.result)
+                self.status("Baza danych została odblokowana")
+                return True
+            except WrongPassword:
+                error = "Nieprawidłowe hasło."
+            except Exception as e:
+                error = f"Błąd: {e}"
+
+    def change_password(self):
+        if not self.ensure_db():
+            return
+        dlg = PasswordDialog(self, "Zmiana hasła", "Podaj nowe hasło do bazy danych.", confirm=True)
+        self.wait_window(dlg)
+        if dlg.result:
+            try:
+                self.db.rekey(dlg.result)
+                self.status("Hasło do bazy danych zostało zmienione")
+            except Exception as e:
+                self.status(f"Nie udało się zmienić hasła: {e}", err=True)
+
     def _on_tab(self):
-        if self.tabs.get() == "Baza danych":
+        if self.tabs.get() != "Baza danych":
+            return
+        if self.ensure_db():
             self.refresh_db()
+        else:
+            self.tabs.set("Skan" if self.result is not None else "Oryginał")
 
     def _build_db_tab(self, p):
         p.grid_columnconfigure(0, weight=2, uniform="a")
@@ -770,6 +1016,8 @@ class App(ctk.CTk):
         self.q.bind("<KeyRelease>", lambda e: self._debounce_search())
         self.in_text = ctk.CTkCheckBox(bar, text="uwzględnij treść dokumentu", command=self.refresh_db)
         self.in_text.grid(row=0, column=1, padx=12)
+        ctk.CTkButton(bar, text="Zmień hasło", width=110, fg_color="#2b2d34", hover_color="#383b44",
+                      command=self.change_password).grid(row=0, column=2)
 
         self.tagbar = ctk.CTkFrame(p, fg_color="transparent")
         self.tagbar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
@@ -818,6 +1066,8 @@ class App(ctk.CTk):
 
     def refresh_db(self):
         self._sjob = None
+        if self.db is None:
+            return
         terms = [t for t in re.split(r"[,\s]+", self.q.get().lower()) if t]
         rows = self.db.search(terms, self.in_text.get() == 1)
         for f in self._items.values():
@@ -915,6 +1165,8 @@ class App(ctk.CTk):
     def save_to_db(self):
         if self.src is None or self.result is None:
             self.status("Brak dokumentu do zapisania. Należy najpierw wczytać dokument.", err=True)
+            return
+        if not self.ensure_db():
             return
         text = self.text.get("1.0", "end").strip()
         title, tags, upd = "", extract_tags(text), False
