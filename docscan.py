@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import sys
 import threading
 import urllib.request
@@ -22,6 +23,11 @@ import cv2
 import numpy as np
 import pytesseract
 from PIL import Image, ImageOps, ImageTk
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
 
 try:
     from sqlcipher3 import dbapi2 as sqlcipher
@@ -596,7 +602,8 @@ class LanguageDialog(ctk.CTkToplevel):
                 self.after(0, lambda c=c, i=i: self.info.configure(
                     text=f"Pobieranie: {c} ({i + 1}/{len(langs)})…", text_color="#8b8f9a"))
                 tmp = os.path.join(d, c + ".part")
-                with urllib.request.urlopen(TESSDATA_URL.format(c), timeout=60) as r, open(tmp, "wb") as f:
+                ctx = ssl.create_default_context(cafile=certifi.where() if certifi else None)
+                with urllib.request.urlopen(TESSDATA_URL.format(c), timeout=60, context=ctx) as r, open(tmp, "wb") as f:
                     shutil.copyfileobj(r, f)
                 if os.path.getsize(tmp) < 100000:
                     raise RuntimeError(f"Nieprawidłowy plik modelu: {c}")
