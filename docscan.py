@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import threading
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -30,6 +31,26 @@ except ImportError:
 BG = "#17181c"
 ACCENT = "#4f8cff"
 IS_WIN = sys.platform.startswith("win")
+
+
+@contextmanager
+def system_libs():
+    if not (sys.platform.startswith("linux") and getattr(sys, "frozen", False)):
+        yield
+        return
+    saved = os.environ.get("LD_LIBRARY_PATH")
+    orig = os.environ.get("LD_LIBRARY_PATH_ORIG")
+    if orig is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = orig
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LD_LIBRARY_PATH", None)
+        else:
+            os.environ["LD_LIBRARY_PATH"] = saved
 
 
 def find_tesseract():
@@ -159,9 +180,10 @@ def clean_ocr_data(d, min_conf=55):
 
 
 def ocr_text(img, lang, filt=True):
-    if not filt:
-        return pytesseract.image_to_string(img, lang=lang)
-    d = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT)
+    with system_libs():
+        if not filt:
+            return pytesseract.image_to_string(img, lang=lang)
+        d = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT)
     return clean_ocr_data(d)
 
 
@@ -604,7 +626,8 @@ class App(ctk.CTk):
     def _languages(self):
         want = ["pol+eng", "pol", "eng"]
         try:
-            avail = set(pytesseract.get_languages(config=""))
+            with system_libs():
+                avail = set(pytesseract.get_languages(config=""))
         except Exception:
             return want
         out = []
